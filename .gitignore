@@ -1,0 +1,24 @@
+**/.idea/
+**/.claude/settings.local.json
+**/node_modules/
+**/dist/
+**/release/
+**/bundle/
+**/.nuxt/
+**/.pnpm-store/
+**/src-tauri/binaries/
+*.tar.gz
+*.exe
+*.dll
+*.asar
+*.log
+Thumbs.db
+.DS_Store
+.worktrees/
+.planning/
+.omx/
+desktop/.omx/
+
+# 本地设置 & 安装包备份
+desktop/build_log.txt
+desktop/release-backup-*/

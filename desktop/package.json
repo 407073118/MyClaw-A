@@ -1,0 +1,114 @@
+{
+  "name": "myclaw-personal-desktop",
+  "version": "0.1.0",
+  "description": "MyClaw Personal Desktop - Electron + React",
+  "main": "dist/src/main/index.js",
+  "scripts": {
+    "dev": "node scripts/dev.js",
+    "dev:main": "concurrently -k \"tsc -p tsconfig.main.json --watch\" \"tsc-alias -p tsconfig.main.json --watch\"",
+    "dev:renderer": "vite",
+    "lint": "eslint \"src/renderer/**/*.{ts,tsx}\" \"tests/**/*.{ts,tsx}\"",
+    "clean": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\"",
+    "build": "node scripts/set-env.js development && pnpm run clean && pnpm run build:main && pnpm run build:renderer",
+    "build:pre": "node scripts/set-env.js pre && pnpm run clean && pnpm run build:main && pnpm run build:renderer",
+    "build:prod": "node scripts/set-env.js production && pnpm run clean && pnpm run build:main && pnpm run build:renderer",
+    "build:main": "tsc -p tsconfig.main.json && tsc-alias -p tsconfig.main.json && node scripts/copy-ppt-templates.js",
+    "build:renderer": "vite build",
+    "start": "node scripts/start.js",
+    "pack": "pnpm run build && electron-builder --dir",
+    "dist": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false pnpm run build && electron-builder",
+    "dist:pre": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false pnpm run build:pre && electron-builder",
+    "dist:prod": "cross-env CSC_IDENTITY_AUTO_DISCOVERY=false pnpm run build:prod && electron-builder",
+    "scorecard:model-runtime": "node scripts/model-runtime-scorecard.js",
+    "typecheck": "tsc --noEmit -p tsconfig.main.json && tsc --noEmit -p tsconfig.renderer.json",
+    "test": "vitest run",
+    "postinstall": "node scripts/install-app-deps-safe.js"
+  },
+  "dependencies": {
+    "@tanstack/react-virtual": "^3.13.24",
+    "electron-updater": "^6.8.3",
+    "handlebars": "^4.7.9",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.468.0",
+    "mammoth": "^1.8.0",
+    "marked": "^17.0.5",
+    "monaco-editor": "^0.55.1",
+    "pdfjs-dist": "^3.11.174",
+    "playwright-core": "^1.52.0",
+    "pptxgenjs": "^4.0.1",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^6.28.0",
+    "sql.js": "^1.11.0",
+    "ws": "^8.20.0",
+    "xlsx": "^0.18.5",
+    "zustand": "^5.0.2"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.1.0",
+    "@types/node": "^22.10.0",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.1",
+    "@typescript-eslint/parser": "^8.58.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.0",
+    "cross-env": "^10.1.0",
+    "electron": "^33.2.1",
+    "electron-builder": "^25.1.8",
+    "eslint": "^9.39.4",
+    "eslint-plugin-jsx-a11y": "^6.10.2",
+    "eslint-plugin-react-hooks": "^7.0.1",
+    "globals": "^17.4.0",
+    "jsdom": "^26.0.0",
+    "sharp": "^0.34.5",
+    "tsc-alias": "^1.8.16",
+    "typescript": "^5.8.2",
+    "vite": "^6.2.1",
+    "vitest": "^3.2.4"
+  },
+  "pnpm": {
+    "ignoredBuiltDependencies": [
+      "canvas"
+    ]
+  },
+  "build": {
+    "appId": "com.myclaw.personal",
+    "productName": "MyClaw Personal",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "node_modules/**/*",
+      "builtin-skills/**/*"
+    ],
+    "icon": "build/icon.png",
+    "win": {
+      "target": [
+        "nsis"
+      ],
+      "icon": "build/icon.ico",
+      "signAndEditExecutable": false,
+      "sign": null
+    },
+    "mac": {
+      "icon": "build/icon.png"
+    },
+    "linux": {
+      "icon": "build/icons"
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "perMachine": true,
+      "include": "build/installer.nsh",
+      "installerIcon": "build/icon.ico"
+    },
+    "publish": {
+      "provider": "github",
+      "owner": "407073118",
+      "repo": "MyClaw-desktop-releases",
+      "releaseType": "release"
+    }
+  }
+}

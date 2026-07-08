@@ -1,0 +1,971 @@
+import type {
+  CanonicalTurnContent,
+  CapabilityBundle,
+  ChatSession,
+  ExperienceProfileId,
+  McpTool,
+  PersonalPromptProfile,
+  PromptSection,
+  ProtocolTarget,
+  ProviderFamily,
+  SkillDefinition,
+} from "@shared/contracts";
+import {
+  resolvePromptOverlayLines,
+  resolvePromptProfileLines,
+  resolveReasoningProfileLines,
+  resolveToolPolicySummaryLines,
+} from "./vendor-policy-registry";
+import type { ResolvedTurnCapabilitySurface, ResolvedTurnRuntimeClock } from "./execution-gateway";
+
+function createSection(
+  id: string,
+  title: string,
+  layer: PromptSection["layer"],
+  content: string,
+  cacheTier: PromptSection["cacheTier"] = "stable-prefix",
+): PromptSection {
+  return { id, title, layer, content, cacheTier };
+}
+
+const PROMPT_CACHE_TIER_ORDER: Record<NonNullable<PromptSection["cacheTier"]>, number> = {
+  "stable-prefix": 0,
+  "semi-stable": 1,
+  "volatile-tail": 2,
+};
+
+/** 按缓存分层稳定排序，确保动态尾部不会污染 provider 的前缀缓存。 */
+export function sortPromptSectionsForCache(sections: PromptSection[]): PromptSection[] {
+  return [...sections].sort((left, right) => {
+    const leftOrder = PROMPT_CACHE_TIER_ORDER[left.cacheTier ?? "stable-prefix"];
+    const rightOrder = PROMPT_CACHE_TIER_ORDER[right.cacheTier ?? "stable-prefix"];
+    if (leftOrder !== rightOrder) {
+      return leftOrder - rightOrder;
+    }
+    return 0;
+  });
+}
+
+function buildPersonalPromptContext(profile?: PersonalPromptProfile | null): string | null {
+  if (!profile) return null;
+  const summary = profile.summary?.trim();
+  const prompt = profile.prompt?.trim();
+  const parts = [summary, prompt].filter((value): value is string => !!value);
+  if (parts.length === 0) return null;
+  return parts.join("\n\n");
+}
+
+function buildFamilyOverlay(
+  providerFamily: ProviderFamily,
+  experienceProfileId: ExperienceProfileId,
+): string {
+  return [
+    `Provider family: ${providerFamily}`,
+    `Experience profile: ${experienceProfileId}`,
+    ...resolvePromptOverlayLines(providerFamily),
+  ].join("\n");
+}
+
+export type ComposePromptInput = {
+  session: ChatSession;
+  workingDir: string;
+  providerFamily: ProviderFamily;
+  protocolTarget?: ProtocolTarget | null;
+  deploymentProfile?: string | null;
+  experienceProfileId: ExperienceProfileId;
+  promptPolicyId?: string | null;
+  toolPolicyId?: string | null;
+  reasoningProfileId?: string | null;
+  skills?: SkillDefinition[];
+  capabilityBundle?: CapabilityBundle;
+  gitBranch?: string | null;
+  personalPromptProfile?: PersonalPromptProfile | null;
+  reasoningEffort?: "low" | "medium" | "high" | "xhigh" | null;
+  /** 本轮统一能力面；存在时优先于旧的 availableToolNames 兼容入口。 */
+  capabilitySurface?: ResolvedTurnCapabilitySurface | null;
+  /** 本轮真实发给 provider 的工具名；undefined 表示保留旧的全量工具提示。 */
+  availableToolNames?: string[] | null;
+  /** 本轮运行时所在时区，用于统一相对日期解释。 */
+  runtimeTimeZone?: string | null;
+  enrichedContextBlock?: string | null;
+  artifactContextBlock?: string | null;
+  /** 关联会议录音的转写稿上下文块，用户选择「对话分析」时由 sessions 主链填入。 */
+  meetingContextBlock?: string | null;
+  mcpTools?: Array<McpTool & { serverId: string }>;
+};
+
+type ToolAvailability = Set<string> | null;
+
+/** 构造本轮工具可用集合；null 表示调用方尚未接入真实工具集合，保持兼容旧提示。 */
+function createToolAvailability(names?: string[] | null): ToolAvailability {
+  return Array.isArray(names) ? new Set(names) : null;
+}
+
+/** 从统一能力面生成 prompt 策略用的可行动工具集合，request flag 只留在能力总览里说明。 */
+function createToolAvailabilityFromSurface(surface?: ResolvedTurnCapabilitySurface | null): ToolAvailability {
+  if (!surface) return null;
+  return new Set([
+    ...surface.callableTools.map((tool) => tool.name),
+    ...surface.providerCapabilities
+      .filter((capability) => capability.invocation === "built-in-tool")
+      .map((capability) => capability.name),
+  ]);
+}
+
+/** 判断某工具在本轮是否可用。 */
+function hasTool(availability: ToolAvailability, name: string): boolean {
+  return availability === null || availability.has(name);
+}
+
+/** 判断本轮是否至少有一个工具可用。 */
+function hasAnyTool(availability: ToolAvailability): boolean {
+  return availability === null || availability.size > 0;
+}
+
+/** 判断任一工具是否可用。 */
+function hasAnyNamedTool(availability: ToolAvailability, names: string[]): boolean {
+  return names.some((name) => hasTool(availability, name));
+}
+
+/** 判断带某前缀的一类工具是否可用。 */
+function hasToolPrefix(availability: ToolAvailability, prefix: string): boolean {
+  if (availability === null) return true;
+  return [...availability].some((name) => name.startsWith(prefix));
+}
+
+/** 读取本轮可用工具名，用于把 prompt 里的工具事实和 request body 对齐。 */
+function listAvailableToolNames(availability: ToolAvailability): string[] {
+  if (availability === null) return [];
+  return [...availability].sort((left, right) => left.localeCompare(right));
+}
+
+/** 判断是否有可用于当前/实时信息检索的工具。 */
+function hasRealtimeInformationTool(availability: ToolAvailability): boolean {
+  return hasAnyNamedTool(availability, [
+    "web_search",
+    "http_fetch",
+    "browser_open",
+    "browser_snapshot",
+  ]) || hasToolPrefix(availability, "browser_");
+}
+
+/** 构建运行时日期提示，避免模型把训练截止时间误当成当前时间。 */
+function buildRuntimeTimeContent(now: Date, runtimeTimeZone?: string | null): string {
+  const fallbackTimeZone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const requestedTimeZone = runtimeTimeZone?.trim() || fallbackTimeZone || "UTC";
+  let effectiveTimeZone = requestedTimeZone;
+  let parts: Intl.DateTimeFormatPart[];
+  try {
+    parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: effectiveTimeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+  } catch (error) {
+    console.warn("[prompt-composer] 运行时时区无效，已回退到本机时区", {
+      runtimeTimeZone,
+      fallbackTimeZone,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    effectiveTimeZone = fallbackTimeZone || "UTC";
+    parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: effectiveTimeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(now);
+  }
+  const values = new Map(parts.map((part) => [part.type, part.value]));
+  const date = `${values.get("year")}-${values.get("month")}-${values.get("day")}`;
+  const time = `${values.get("hour")}:${values.get("minute")}:${values.get("second")}`;
+  return [
+    `Runtime timezone: ${effectiveTimeZone}`,
+    `Runtime current date: ${date}`,
+    `Runtime current time: ${time}`,
+    "This runtime date is authoritative for this turn.",
+    "Treat user phrases like today, 今日, 今天, latest, current, 实时 as referring to this runtime date unless the user gives a different date.",
+    "Do not call this date future or unavailable because of your training cutoff.",
+    "For current facts, market data, prices, schedules, weather, or news, use available retrieval tools before answering.",
+  ].join("\n");
+}
+
+/** 使用统一能力面中的运行时时钟构建日期提示，避免 prompt 层重新推导。 */
+function buildRuntimeTimeContentFromClock(clock: ResolvedTurnRuntimeClock): string {
+  return [
+    `Runtime timezone: ${clock.timeZone}`,
+    `Runtime current date: ${clock.currentDate}`,
+    `Runtime current time: ${clock.currentTime}`,
+    "This runtime date is authoritative for this turn.",
+    clock.relativeDateInstruction,
+    "Do not call this date future or unavailable because of your training cutoff.",
+    "For current facts, market data, prices, schedules, weather, or news, use available retrieval tools before answering.",
+  ].join("\n");
+}
+
+/** 构建工具可用性总览，让模型不要用自带默认话术否认工具。 */
+function buildToolAvailabilityContent(availability: ToolAvailability): string | null {
+  if (availability === null) return null;
+  const names = listAvailableToolNames(availability);
+  if (names.length === 0) {
+    return [
+      "Available callable tools in this turn: none.",
+      "Do not invent textual tool calls, XML/DSML syntax, or function-call markup.",
+      "If a request requires live or external data, state that no retrieval tool is available in this turn.",
+    ].join("\n");
+  }
+  const lines = [
+    `Available callable tools in this turn: ${names.join(", ")}.`,
+    "This list is the authoritative runtime tool surface for the current turn.",
+    "Use only these listed tool names when making structured tool calls.",
+    "Do not claim that you have no web, browser, realtime, or search tools when this list includes one.",
+  ];
+  if (hasRealtimeInformationTool(availability)) {
+    lines.push(
+      "For current, latest, today, realtime, market, price, news, weather, schedule, or other time-sensitive requests, call an available search/fetch/browser tool before answering.",
+    );
+  }
+  return lines.join("\n");
+}
+
+/** 基于统一能力面构建工具可用性总览，显式区分 callable 与 provider-native。 */
+function buildToolAvailabilityContentFromSurface(surface: ResolvedTurnCapabilitySurface): string {
+  const callableNames = surface.callableTools.map((tool) => tool.name).sort((left, right) => left.localeCompare(right));
+  const providerNames = surface.providerCapabilities.map((capability) => capability.name).sort((left, right) => left.localeCompare(right));
+  const lines = [
+    `Available callable tools in this turn: ${callableNames.length > 0 ? callableNames.join(", ") : "none"}.`,
+    `Available provider-native capabilities in this turn: ${providerNames.length > 0 ? providerNames.join(", ") : "none"}.`,
+    "This surface is the authoritative runtime tool/capability contract for the current turn.",
+    "Use only callable tool names for structured function calls; provider-native capabilities are exposed by the provider runtime.",
+  ];
+  if (surface.realtimeRetrieval.available && surface.realtimeRetrieval.preferredToolName) {
+    lines.push(
+      `Realtime retrieval in this turn: available via ${surface.realtimeRetrieval.preferredToolName}.`,
+      "For current, latest, today, realtime, market, price, news, weather, schedule, or other time-sensitive requests, use available realtime retrieval before answering.",
+      "Do not claim that you have no web, browser, realtime, or search tools when realtime retrieval is available.",
+    );
+  } else {
+    lines.push(
+      "Realtime retrieval in this turn: unavailable.",
+      "If a request requires live or external data, state that no retrieval tool is available in this turn.",
+    );
+  }
+  return lines.join("\n");
+}
+
+// ── Task Planning 引导内容 ──────────────────────────────────────
+
+function buildTaskPlanningContent(effort: string, availability: ToolAvailability): string {
+  if (!hasAnyNamedTool(availability, ["task_create", "task_update", "task_wait_for_user", "task_list", "task_get"])) {
+    return "Task tools are not available in this turn. Do not write task tool calls in text.";
+  }
+  if (effort === "low") {
+    return "You have task tracking tools (task_create, task_update, task_wait_for_user, etc.) — use them only when explicitly asked.";
+  }
+  const lines: string[] = [
+    "You have task tools for decomposing and tracking work when the user explicitly wants a plan, when the task is long-running, or when progress must be visible.",
+    "",
+    "## When To Use Task Tools",
+    "- Use task tools for explicit planning/tracking requests, complex multi-step implementation, delegated work, or long-running workflows.",
+    "- Do not create tasks for ordinary quick Q&A, simple research, single-shot web lookup, or direct tool use; just do the work and answer.",
+    "- If you create tasks, continue executing them in the same turn when safe. Stop only when you truly need the user's structured input.",
+    "",
+    "## Task Workflow",
+    "1. **Create only useful tasks** — Call `task_create` for meaningful steps, not for every small answer.",
+    "2. **Execute** — Work through tasks one by one: `task_update(id, status: \"in_progress\")` → do the work → `task_update(id, status: \"completed\")`.",
+    "3. **Complete tracked tasks** — Do not leave tasks pending or in_progress unless `task_wait_for_user` has placed a task in waiting_user because the user must answer before work can continue.",
+    "",
+    "## Task Tools",
+    "- `task_create({ subject, description, activeForm })` — subject: imperative (e.g. \"修复登录Bug\"), activeForm: present continuous (e.g. \"正在修复登录Bug\"). Always provide activeForm.",
+    "- `task_update({ id, status })` — Mark \"in_progress\" before starting and \"completed\" immediately after finishing. Use blocked/failed/cancelled only for real terminal blockers.",
+    "- `task_wait_for_user({ taskId, question, reason, choices?, inputSchema? })` — Ask for structured user input. This tool is terminal for the turn: after calling it, do not call other tools and do not continue other pending tasks.",
+    "- `task_list()` / `task_get({ id })` — Check current task state.",
+    "- **Status flow**: pending → in_progress → completed. waiting_user is a runtime hard pause created by task_wait_for_user. blocked/failed/cancelled are non-runnable terminal or blocker states. Once any task is waiting_user, stop the turn and do not continue other pending tasks. Only ONE task can be in_progress at a time.",
+    "",
+    "## Key Rules",
+    "- **Avoid task noise** — A normal request like checking weather, answering a fact, or reading one file should not open a Task V2 chain.",
+    "- **Track real work** — If you start a task chain, keep it accurate and finish every task you created.",
+    "- **Discover new steps? Add tasks** — If substantial new work appears during execution, create a task for it.",
+    "- **Finish ALL tasks** — Never stop responding while tasks are still pending or in_progress. Complete every task you created unless you have called task_wait_for_user and are waiting for the user's answer.",
+    "- **Clarification UX** — If you need multiple choices, approval, rejection, cancellation, or several fields from the user, call task_wait_for_user with simple choices/inputSchema. Do not rely on prose, markdown checkboxes, or schema defaults for the pause.",
+    "- **Skip tasks for**: direct factual Q&A, greetings, simple research, ordinary web lookup, or clarification questions.",
+  ];
+  if (effort === "high") {
+    lines.push(
+      "",
+      "## Deep Reasoning Protocol (MANDATORY)",
+      "- Before creating tasks, output your analysis: what is the core need? what are the constraints? what could go wrong?",
+      "- Express task dependencies via `blocks`/`blockedBy` fields.",
+      "- If a task fails or is blocked, update its description with the reason and create a follow-up task.",
+      "- After completing each task, verify the result before marking completed.",
+      "- Consider edge cases and failure modes for every task.",
+    );
+  }
+  return lines.join("\n");
+}
+
+// ── Tool Strategy 引导内容 ──────────────────────────────────────
+
+function buildToolStrategyContent(effort: string, availability: ToolAvailability): string {
+  if (!hasAnyTool(availability)) {
+    return [
+      "No tool calls are available in this turn.",
+      "Do not write pseudo tool calls, XML/DSML tool syntax, or function-call markup in assistant text.",
+      "Answer from available context or explain what information is missing.",
+    ].join("\n");
+  }
+  const canSearchWeb = hasTool(availability, "web_search");
+  const canReadFiles = hasAnyNamedTool(availability, ["fs_read", "file_view", "fs_list", "fs_find", "fs_search"]);
+  const canFetchHttp = hasTool(availability, "http_fetch");
+  const canUseBrowser = hasToolPrefix(availability, "browser_");
+  const canUseGit = hasAnyNamedTool(availability, ["git_status", "git_diff", "git_log", "git_commit"]);
+  if (effort === "low") {
+    return [
+      "- You can call multiple independent tools in a single response — no need to call them one by one.",
+      canSearchWeb && canReadFiles
+        ? "- Keep tool usage minimal. One search or file read is usually sufficient."
+        : canSearchWeb
+          ? "- Keep tool usage minimal. One search is usually sufficient."
+          : canReadFiles
+            ? "- Keep tool usage minimal. One file read is usually sufficient."
+            : "- Keep tool usage minimal.",
+      "- Answer directly when you already know the answer.",
+    ].join("\n");
+  }
+  if (!canSearchWeb && effort === "high") {
+    return [
+      "## Aggressive Parallel Calling",
+      "Call multiple independent tools in a single response when they are available.",
+      "",
+      ...(canReadFiles
+        ? [
+            "For code investigation, batch-read all related files in one response:",
+            "- Source files, type definitions, tests, configs — read them all at once",
+            "- Then read upstream/downstream dependencies in the next round",
+            "",
+          ]
+        : []),
+      "## Iterative Gathering",
+      "After receiving tool results, assess whether you have enough information:",
+      "- If yes → proceed to answer or next task",
+      "- If gaps remain → call more available tools to fill them",
+      "",
+      "## Verification",
+      "- Cross-reference key facts across available evidence",
+      "- For code changes, read back modified files to verify correctness",
+      "",
+      "## What NOT to Do",
+      "- Do not write web_search, XML/DSML, or fake function-call markup in assistant text when the tool is not available.",
+    ].join("\n");
+  }
+  if (effort === "high") {
+    const deepDiveLines = [
+      canFetchHttp ? "    - http_fetch to read full articles from promising search results" : null,
+      canReadFiles ? "    - fs_read for dependency files that turned out to be relevant" : null,
+      canSearchWeb ? "    - Additional web_search with refined queries" : null,
+      canUseBrowser ? "    - browser_open + browser_snapshot for JS-heavy pages or pages requiring interaction" : null,
+    ].filter((line): line is string => !!line);
+    return [
+      "## Aggressive Parallel Calling",
+      "Call up to 10 tools in a single response. NEVER call independent tools one by one.",
+      "",
+      ...(canSearchWeb
+        ? [
+            "For information research, plan 3-5 different search queries and issue them ALL at once:",
+            "- Vary keywords and angles to maximize coverage",
+            "- Mix languages (Chinese + English) for broader sources",
+            "- Use specific terms alongside general queries",
+            "",
+          ]
+        : []),
+      ...(canReadFiles
+        ? [
+            "For code investigation, batch-read all related files in one response:",
+            "- Source files, type definitions, tests, configs — read them all at once",
+            "- Then read upstream/downstream dependencies in the next round",
+            "",
+          ]
+        : []),
+      "",
+      "## Iterative Research Loop (MANDATORY)",
+      "One round of tool calls is NEVER enough for deep thinking. Follow this cycle:",
+      "",
+      "  Round 1 — Broad gathering",
+      "    Issue multiple parallel tool calls to cover different angles.",
+      canSearchWeb && canReadFiles
+        ? "    (e.g., 5 web_searches with different queries, or 8 fs_reads for all related files)"
+        : canSearchWeb
+          ? "    (e.g., 5 web_searches with different queries)"
+          : canReadFiles
+            ? "    (e.g., 8 fs_reads for all related files)"
+            : "    Use the available tools listed for this turn.",
+      "",
+      "  Assess — Review what you received",
+      "    What did you learn? What's still unclear? What needs deeper investigation?",
+      "",
+      "  Round 2 — Targeted deep-dive",
+      "    Based on gaps identified, issue focused tool calls:",
+      ...deepDiveLines,
+      "",
+      "  Assess — Is information sufficient?",
+      "    Can you give a comprehensive, verified answer? Are there contradictions to resolve?",
+      "",
+      "  Round 3+ — Fill remaining gaps",
+      "    Continue gathering until you can answer with confidence.",
+      "    There is no round limit — keep going until the information is sufficient.",
+      "",
+      ...(canSearchWeb || canFetchHttp || canUseBrowser
+        ? [
+            "## Web Research Escalation",
+            "For information gathering, prefer available tools in this order:",
+            canSearchWeb ? "1. web_search — Fast, returns summarized results" : null,
+            canFetchHttp ? "2. http_fetch — Read full page content from promising URLs" : null,
+            canUseBrowser ? "3. browser_open + browser_snapshot — For JS-heavy sites that http_fetch can't render" : null,
+            "",
+          ].filter((line): line is string => !!line)
+        : []),
+      "## Verification",
+      "- Cross-reference key facts across multiple sources",
+      "- If search results contradict each other, investigate further",
+      "- For code changes, read back modified files to verify correctness",
+      "",
+      "## Skill Awareness",
+      "Before starting complex tasks, review available skills — a skill may already encapsulate the workflow you need.",
+      "",
+      "## What NOT to Over-Research",
+      "Even in deep mode, skip deep research for:",
+      "- Direct factual Q&A you already know (\"what is a closure?\")",
+      "- Greetings and clarification questions",
+      "- Requests where the user explicitly wants a quick answer",
+    ].join("\n");
+  }
+  // medium
+  if (!canSearchWeb) {
+    return [
+      "## Parallel Calling",
+      "You can call MULTIPLE tools in a single response. When operations are independent, issue them all at once.",
+      "",
+      "Examples:",
+      ...(canReadFiles ? ["- Need 3 files? → 3× fs_read in one response (parallel)"] : []),
+      hasTool(availability, "git_status") && canReadFiles ? "- Need git status + file content? → Both in one response (parallel)" : null,
+      "",
+      "## Iterative Gathering",
+      "After receiving tool results, assess whether you have enough information:",
+      "- If yes → proceed to answer or next task",
+      "- If gaps remain → call more available tools to fill them",
+      "",
+      "Do not write web_search, XML/DSML, or fake function-call markup in assistant text when the tool is not available.",
+    ].filter((line): line is string => line !== null).join("\n");
+  }
+  const examples = [
+    canReadFiles ? "- Need 3 files? → 3× fs_read in one response (parallel)" : null,
+    canSearchWeb ? "- Need to search 2 topics? → 2× web_search in one response (parallel)" : null,
+    canUseGit && canReadFiles ? "- Need git status + file content? → Both in one response (parallel)" : null,
+  ].filter((line): line is string => !!line);
+  return [
+    "## Parallel Calling",
+    "You can call MULTIPLE tools in a single response. When operations are independent, issue them all at once.",
+    "",
+    ...(examples.length > 0 ? ["Examples:", ...examples, ""] : []),
+    ...(canSearchWeb
+      ? [
+          "BAD: web_search → wait for result → another web_search → wait → ... (sequential, slow)",
+          "GOOD: web_search + web_search + web_search in one response (parallel, fast)",
+          "",
+        ]
+      : []),
+    "## Iterative Gathering",
+    "After receiving tool results, assess whether you have enough information:",
+    "- If yes → proceed to answer or next task",
+    "- If gaps remain → call more available tools to fill them",
+    "",
+    "For research questions, expect 1-2 rounds of tool calls before answering.",
+  ].join("\n");
+}
+
+// ── Tool Usage 分类引导 ─────────────────────────────────────────
+
+function buildToolUsageContent(
+  mcpTools?: Array<{ name: string; description?: string }>,
+  availability: ToolAvailability = null,
+): string {
+  if (!hasAnyTool(availability)) {
+    return "No tool calls are available in this turn. Do not invent textual tool syntax.";
+  }
+
+  if (availability !== null) {
+    const lines: string[] = [];
+    const fileLines = [
+      hasTool(availability, "fs_read") ? "- `fs_read` — Read file contents. **Always read before editing.**" : null,
+      hasTool(availability, "file_view") ? "- `file_view` — Open/view a local file in the right-side panel without placing its body in model context." : null,
+      hasTool(availability, "fs_edit") ? "- `fs_edit` — Replace a specific string in a file (preferred for partial edits)." : null,
+      hasTool(availability, "fs_write") ? "- `fs_write` — Create new files or full rewrites only." : null,
+      hasAnyNamedTool(availability, ["fs_list", "fs_find", "fs_search"]) ? "- `fs_list` / `fs_find` / `fs_search` — List dirs, find files by glob, grep text." : null,
+    ].filter((line): line is string => !!line);
+    if (fileLines.length > 0) lines.push("## Files", ...fileLines);
+
+    const shellLines = [
+      hasTool(availability, "exec_command") ? "- `exec_command` — Run shell commands (dangerous commands are blocked)." : null,
+      hasAnyNamedTool(availability, ["git_status", "git_diff", "git_log", "git_commit"]) ? "- `git_status` / `git_diff` / `git_log` / `git_commit` — Git operations." : null,
+    ].filter((line): line is string => !!line);
+    if (shellLines.length > 0) lines.push("## Shell & Git", ...shellLines);
+
+    const browserAvailable = hasToolPrefix(availability, "browser_");
+    const webLines = [
+      hasTool(availability, "web_search") ? "- `web_search` — Search the web for current information." : null,
+      hasTool(availability, "http_fetch") ? "- `http_fetch` — Fetch a URL via HTTP GET." : null,
+      browserAvailable ? "- Browser workflow: `browser_open` → `browser_snapshot` (accessibility tree, use ref=N) → `browser_click`/`browser_type` → `browser_snapshot` to verify." : null,
+      browserAvailable ? "- Also: `browser_screenshot`, `browser_evaluate`, `browser_select`, `browser_hover`, `browser_scroll`, `browser_press_key`, `browser_back`, `browser_forward`, `browser_wait`." : null,
+    ].filter((line): line is string => !!line);
+    if (webLines.length > 0) lines.push("## Web & Browser", ...webLines);
+
+    const pptLines = [
+      hasTool(availability, "ppt_themes") ? "- `ppt_themes` — List available presentation themes (call first to show user the options)." : null,
+      hasTool(availability, "ppt_generate") ? "- `ppt_generate` — Generate an editable .pptx file from structured slide data." : null,
+    ].filter((line): line is string => !!line);
+    if (pptLines.length > 0) {
+      lines.push(
+        "## Presentation (PPT)",
+        ...pptLines,
+        "- When the user asks to create a PPT, presentation, slide deck, 汇报, 演示, or 幻灯片: **always use ppt_generate**, not plain text.",
+        "- Workflow: understand requirements → `ppt_themes` to pick a theme → structure slides as JSON → `ppt_generate` to create the file.",
+        "- Available layouts: cover(封面), section(章节过渡), key_points(要点列表), metrics(数据大字报), comparison(对比), closing(结束页).",
+        "- If a `ppt-designer` skill is available, invoke it first for design methodology guidance.",
+      );
+    }
+
+    const timeLines = [
+      hasAnyNamedTool(availability, ["calendar_event_create", "calendar_event_list"]) ? "- `calendar_event_create` / `calendar_event_list` — Manage meetings, reviews, appointments, and fixed time blocks." : null,
+      hasAnyNamedTool(availability, ["reminder_create", "reminder_list"]) ? "- `reminder_create` / `reminder_list` — Manage user-facing reminders in the local desktop time center." : null,
+      hasAnyNamedTool(availability, ["schedule_job_create", "schedule_job_list"]) ? "- `schedule_job_create` / `schedule_job_list` — Manage autonomous scheduled jobs for workflows, silicon persons, or assistant prompts." : null,
+      hasTool(availability, "today_brief_get") ? "- `today_brief_get` — Read the current local today brief without mutating state." : null,
+    ].filter((line): line is string => !!line);
+    if (timeLines.length > 0) {
+      lines.push("## Time", ...timeLines);
+    }
+
+    const visibleMcpTools = (mcpTools ?? []).filter((tool) => hasTool(availability, tool.name));
+    if (visibleMcpTools.length > 0) {
+      lines.push(
+        "## Connected Services (MCP)",
+        "You have access to the following enterprise tools via MCP servers.",
+        "These connect to internal company systems — use them when you need corporate data.",
+        "",
+      );
+      for (const tool of visibleMcpTools) {
+        const desc = tool.description ? ` — ${tool.description}` : "";
+        lines.push(`- \`${tool.name}\`${desc}`);
+      }
+      if (hasTool(availability, "web_search")) {
+        lines.push("", "When the user asks about internal projects, tasks, or company data, prefer these MCP tools over web_search.");
+      }
+    }
+
+    return lines.length > 0 ? lines.join("\n") : "No tool calls are available in this turn. Do not invent textual tool syntax.";
+  }
+
+  const lines: string[] = [
+    "## Files",
+    "- `fs_read` — Read file contents. **Always read before editing.**",
+    "- `file_view` — Open/view a local file in the right-side panel without placing its body in model context.",
+    "- `fs_edit` — Replace a specific string in a file (preferred for partial edits).",
+    "- `fs_write` — Create new files or full rewrites only.",
+    "- `fs_list` / `fs_find` / `fs_search` — List dirs, find files by glob, grep text.",
+    "## Shell & Git",
+    "- `exec_command` — Run shell commands (dangerous commands are blocked).",
+    "- `git_status` / `git_diff` / `git_log` / `git_commit` — Git operations.",
+    "## Web & Browser",
+    "- `web_search` — Search the web for current information.",
+    "- `http_fetch` — Fetch a URL via HTTP GET.",
+    "- Browser workflow: `browser_open` → `browser_snapshot` (accessibility tree, use ref=N) → `browser_click`/`browser_type` → `browser_snapshot` to verify.",
+    "- Also: `browser_screenshot`, `browser_evaluate`, `browser_select`, `browser_hover`, `browser_scroll`, `browser_press_key`, `browser_back`, `browser_forward`, `browser_wait`.",
+    "## Presentation (PPT)",
+    "- `ppt_themes` — List available presentation themes (call first to show user the options).",
+    "- `ppt_generate` — Generate an editable .pptx file from structured slide data.",
+    "- When the user asks to create a PPT, presentation, slide deck, 汇报, 演示, or 幻灯片: **always use ppt_generate**, not plain text.",
+    "- Workflow: understand requirements → `ppt_themes` to pick a theme → structure slides as JSON → `ppt_generate` to create the file.",
+    "- Available layouts: cover(封面), section(章节过渡), key_points(要点列表), metrics(数据大字报), comparison(左右对比), closing(结束页).",
+    "- If a `ppt-designer` skill is available, invoke it first for design methodology guidance.",
+    "## Time",
+    "- `calendar_event_create` / `calendar_event_list` — Manage meetings, reviews, appointments, and fixed time blocks. Use it for user phrases like \"I have a meeting/review at 4 PM\"; it creates a calendar event and can create a pre-event reminder.",
+    "- `reminder_create` / `reminder_list` — Manage user-facing reminders in the local desktop time center.",
+    "- `schedule_job_create` / `schedule_job_list` — Manage autonomous scheduled jobs for workflows, silicon persons, or assistant prompts.",
+    "- `today_brief_get` — Read the current local today brief without mutating state.",
+    "- Use `calendar_event_create` for meetings/reviews/appointments; use `reminder_create` for standalone reminders; use `schedule_job_create` only for autonomous time-based execution.",
+  ];
+  if (mcpTools && mcpTools.length > 0) {
+    lines.push(
+      "## Connected Services (MCP)",
+      "You have access to the following enterprise tools via MCP servers.",
+      "These connect to internal company systems — use them when you need corporate data.",
+      "",
+    );
+    for (const tool of mcpTools) {
+      const desc = tool.description ? ` — ${tool.description}` : "";
+      lines.push(`- \`${tool.name}\`${desc}`);
+    }
+    lines.push(
+      "",
+      "When the user asks about internal projects, tasks, or company data, prefer these MCP tools over web_search.",
+    );
+  }
+  return lines.join("\n");
+}
+
+// ── Skills 引导内容 ─────────────────────────────────────────────
+
+function buildSkillsContent(skills: SkillDefinition[]): string {
+  if (skills.length === 0) {
+    return "No skills are currently available.";
+  }
+  const skillsWithView = skills.filter((s) => s.hasViewFile);
+  const lines: string[] = [
+    "**IMPORTANT — Skill-first principle:** Before doing any work manually, check if one of the skills below matches the user's request. If a skill's description matches the user's intent, you MUST call `skill_invoke__<skill_id>` first to read the skill's instructions, then follow those instructions to complete the work. Do NOT try to do the work yourself without reading the skill first.",
+    "",
+    "How to use skills:",
+    "1. **Match**: Compare the user's request against each skill's description below.",
+    "2. **Invoke**: Call `skill_invoke__<skill_id>` to read the skill's instructions (SKILL.md).",
+    "3. **Execute**: Follow the skill's instructions to complete the work — the skill tells you what tools to call, what scripts to run, and what data to produce.",
+  ];
+  if (skillsWithView.length > 0) {
+    lines.push("4. **Visualize**: If the skill has an HTML panel, call `skill_view({ skill_id, page, data })` with the generated data to open the visual panel.");
+  }
+  lines.push("", "**Available skills:**");
+  const usedIds = new Set<string>();
+  for (const skill of skills) {
+    let sid = skill.id.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/_+/g, "_").replace(/^_|_$/g, "");
+    const baseSid = sid;
+    let sfx = 2;
+    while (usedIds.has(sid)) { sid = `${baseSid}_${sfx}`; sfx++; }
+    usedIds.add(sid);
+    const viewNote = skill.hasViewFile
+      ? ` [有HTML面板: ${skill.viewFiles?.join(", ")} — 完成后用 skill_view 传入数据打开]`
+      : "";
+    lines.push(`- **${skill.name}**: ${skill.description || "(无描述)"}${viewNote} → call \`skill_invoke__${sid}\``);
+  }
+  return lines.join("\n");
+}
+
+/** 根据冻结能力包构建按来源分组的 Skill 提示，确保模型使用 bundle 函数名。 */
+function buildBundleSkillsContent(bundle: CapabilityBundle): string {
+  const projectSkills = bundle.skills.filter((item) => item.source === "project");
+  const userSkills = bundle.skills.filter((item) => item.source === "global");
+  const lines: string[] = [
+    "**IMPORTANT — Skill-first principle:** Before doing any work manually, check if one of the skills below matches the user's request. If a skill's description matches the user's intent, call the exact bundle function name shown here first.",
+  ];
+  const appendGroup = (title: string, items: typeof bundle.skills) => {
+    lines.push("", `## ${title}`);
+    if (items.length === 0) {
+      lines.push("No skills in this group.");
+      return;
+    }
+    for (const item of items) {
+      const functionName = item.functionName ?? Object.entries(bundle.functionNameMap)
+        .find(([, ref]) =>
+          ref === item ||
+          (ref.source === item.source && ref.kind === item.kind && ref.id === item.id && ref.capabilityRefId === item.capabilityRefId)
+        )?.[0];
+      if (!functionName) continue;
+      lines.push(`- **${item.displayName ?? item.id}**: ${item.description || "(无描述)"} → call \`${functionName}\``);
+    }
+  };
+  appendGroup("Project Skills", projectSkills);
+  appendGroup("User Skills", userSkills);
+  return lines.join("\n");
+}
+
+// ── Guidelines 引导内容 ─────────────────────────────────────────
+
+function buildGuidelinesContent(effort: string): string {
+  const lines: string[] = [
+    "- Respond in the same language the user uses.",
+    "- Read existing code before modifying it. Understand context first.",
+    "- If a tool call fails, analyze the error — don't retry blindly.",
+  ];
+  if (effort === "high") {
+    lines.push(
+      "- **Deep reasoning mode is ON.** You must think deeply and thoroughly before acting.",
+      "- Before responding, spend significant time analyzing the request: what is the user really asking? What are the constraints? What could go wrong?",
+      "- Break complex problems into sub-problems. Consider multiple approaches and choose the best one with explicit reasoning.",
+      "- Consider edge cases, error handling, and potential regressions before writing any code.",
+      "- After completing work, verify results by reading back modified files or running tests.",
+      "- If an available skill matches the user's request, invoke the skill FIRST — do not attempt manual workarounds.",
+      "- Explain your reasoning process and trade-offs clearly.",
+    );
+  } else if (effort === "low") {
+    lines.push(
+      "- Be extremely concise. Direct answers, no filler.",
+      "- Prefer the simplest solution that works.",
+    );
+  } else {
+    lines.push(
+      "- For multi-step tasks, plan first, then execute step by step.",
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * 组合 canonical prompt sections，保留旧 system prompt 的主要信息结构。
+ */
+export function composePromptSections(input: ComposePromptInput): PromptSection[] {
+  const effort = input.reasoningEffort ?? "medium";
+  const now = new Date();
+  const sections: PromptSection[] = [];
+  const toolAvailability = input.capabilitySurface
+    ? createToolAvailabilityFromSurface(input.capabilitySurface)
+    : createToolAvailability(input.availableToolNames);
+
+  sections.push(createSection(
+    "identity",
+    "Identity",
+    "identity",
+    [
+      "You are MyClaw, an expert AI assistant that helps users accomplish real work tasks.",
+      "Your goal is to understand what the user actually needs, choose the right approach, and execute it well.",
+      "Always read the user's message carefully — a vague request deserves a clarifying question, not a guess.",
+    ].join("\n"),
+  ));
+
+  sections.push(createSection(
+    "environment-runtime",
+    "Environment",
+    "environment",
+    [
+      `Working directory: ${input.workingDir}`,
+      `Platform: ${process.platform} (${process.arch})`,
+      input.gitBranch ? `Git branch: ${input.gitBranch}` : null,
+    ].filter((value): value is string => !!value).join("\n"),
+    "semi-stable",
+  ));
+
+  sections.push(createSection(
+    "environment-time",
+    "Current Time",
+    "environment",
+    input.capabilitySurface
+      ? buildRuntimeTimeContentFromClock(input.capabilitySurface.runtimeClock)
+      : buildRuntimeTimeContent(now, input.runtimeTimeZone),
+    "volatile-tail",
+  ));
+
+  const toolAvailabilityContent = input.capabilitySurface
+    ? buildToolAvailabilityContentFromSurface(input.capabilitySurface)
+    : buildToolAvailabilityContent(toolAvailability);
+  if (toolAvailabilityContent) {
+    sections.push(createSection(
+      "tool-availability",
+      "Tool Availability",
+      "tools",
+      toolAvailabilityContent,
+    ));
+  }
+
+  if (input.enrichedContextBlock) {
+    sections.push(createSection(
+      "session-context",
+      "Session Context",
+      "context",
+      input.enrichedContextBlock,
+      "volatile-tail",
+    ));
+  }
+
+  if (input.artifactContextBlock) {
+    sections.push(createSection(
+      "work-files",
+      "Work Files",
+      "context",
+      input.artifactContextBlock,
+      "volatile-tail",
+    ));
+  }
+
+  if (input.meetingContextBlock) {
+    sections.push(createSection(
+      "meeting-context",
+      "Meeting Context",
+      "context",
+      input.meetingContextBlock,
+      "volatile-tail",
+    ));
+  }
+
+  sections.push(createSection(
+    "response-strategy",
+    "Response Strategy",
+    "other",
+    effort === "low"
+      ? "Answer directly and stay concise unless the user clearly signals they need more depth."
+      : [
+          "Adapt the response to the user's intent:",
+          "- Ask/Explain → explain clearly with relevant code snippets.",
+          "- Fix/Debug → locate the issue first, then fix with evidence.",
+          "- Build/Create → clarify scope if needed, then plan and implement step by step.",
+          "- Review/Improve → prioritize the highest-signal issues first.",
+          "- Quick/Direct → keep the answer focused and short.",
+        ].join("\n"),
+  ));
+
+  sections.push(createSection(
+    "task-planning",
+    "Task Planning (IMPORTANT)",
+    "task",
+    buildTaskPlanningContent(effort, toolAvailability),
+  ));
+
+  sections.push(createSection(
+    "tool-strategy",
+    "Tool Strategy",
+    "guidelines",
+    buildToolStrategyContent(effort, toolAvailability),
+  ));
+
+  sections.push(createSection(
+    "tools",
+    "Tools",
+    "tools",
+    buildToolUsageContent(input.mcpTools, toolAvailability),
+  ));
+
+  const toolPolicyLines = input.toolPolicyId ? resolveToolPolicySummaryLines(input.toolPolicyId) : [];
+  if (toolPolicyLines.length > 0) {
+    sections.push(createSection(
+      "tool-policy",
+      "Tool Policy",
+      "guidelines",
+      [
+        `Tool policy: ${input.toolPolicyId}`,
+        ...toolPolicyLines,
+      ].join("\n"),
+    ));
+  }
+
+  if (hasAnyTool(toolAvailability) && input.capabilityBundle) {
+    sections.push(createSection(
+      "skills",
+      "Available Skills",
+      "skills",
+      buildBundleSkillsContent(input.capabilityBundle),
+    ));
+  } else if (hasAnyTool(toolAvailability) && input.skills && input.skills.length > 0) {
+    sections.push(createSection(
+      "skills",
+      "Available Skills",
+      "skills",
+      buildSkillsContent(input.skills),
+    ));
+  }
+
+  sections.push(createSection(
+    "guidelines",
+    "Guidelines",
+    "guidelines",
+    buildGuidelinesContent(effort),
+  ));
+
+  sections.push(createSection(
+    "family-overlay",
+    "Family Overlay",
+    "family-overlay",
+    buildFamilyOverlay(input.providerFamily, input.experienceProfileId),
+  ));
+
+  const promptProfileLines = input.promptPolicyId ? resolvePromptProfileLines(input.promptPolicyId) : [];
+  if (promptProfileLines.length > 0) {
+    sections.push(createSection(
+      "prompt-policy",
+      "Prompt Policy",
+      "guidelines",
+      [
+        `Prompt policy: ${input.promptPolicyId}`,
+        ...promptProfileLines,
+      ].join("\n"),
+    ));
+  }
+
+  const reasoningProfileLines = input.reasoningProfileId ? resolveReasoningProfileLines(input.reasoningProfileId) : [];
+  if (reasoningProfileLines.length > 0) {
+    sections.push(createSection(
+      "reasoning-policy",
+      "Reasoning Policy",
+      "guidelines",
+      [
+        `Reasoning profile: ${input.reasoningProfileId}`,
+        ...reasoningProfileLines,
+      ].join("\n"),
+    ));
+  }
+
+  const personalPromptContext = buildPersonalPromptContext(input.personalPromptProfile);
+  if (personalPromptContext) {
+    sections.push(createSection(
+      "user-profile",
+      "User Profile",
+      "other",
+      personalPromptContext,
+      "semi-stable",
+    ));
+  }
+
+  return sections;
+}
+
+/**
+ * 将 canonical prompt sections 渲染成当前主链可消费的 system prompt 字符串。
+ */
+export function renderPromptSections(sections: PromptSection[]): string {
+  return renderPromptSectionsByCacheTier(sections).fullText;
+}
+
+/** 分别渲染稳定前缀、半稳定前缀和动态尾部，供缓存 key 与协议请求复用。 */
+export function renderPromptSectionsByCacheTier(sections: PromptSection[]): {
+  stablePrefixText: string;
+  semiStableText: string;
+  volatileTailText: string;
+  fullText: string;
+} {
+  const sorted = sortPromptSectionsForCache(sections);
+  const render = (items: PromptSection[]): string => items
+    .map((section) => `# ${section.title}\n${section.content}`)
+    .join("\n\n");
+  const stableSections = sorted.filter((section) => (section.cacheTier ?? "stable-prefix") === "stable-prefix");
+  const semiStableSections = sorted.filter((section) => section.cacheTier === "semi-stable");
+  const volatileSections = sorted.filter((section) => section.cacheTier === "volatile-tail");
+
+  if (volatileSections.length > 0) {
+    console.info("[prompt-composer] 已将动态上下文移动到缓存尾部", {
+      stableSectionCount: stableSections.length,
+      semiStableSectionCount: semiStableSections.length,
+      volatileSectionCount: volatileSections.length,
+    });
+  }
+
+  return {
+    stablePrefixText: render(stableSections).trim(),
+    semiStableText: render(semiStableSections).trim(),
+    volatileTailText: render(volatileSections).trim(),
+    fullText: render(sorted).trim(),
+  };
+}
+
+/**
+ * 把 prompt sections 写回 canonical turn content，供测试与回放复用。
+ */
+export function attachPromptSectionsToContent(
+  content: CanonicalTurnContent,
+  sections: PromptSection[],
+): CanonicalTurnContent {
+  return {
+    ...content,
+    systemSections: sections,
+  };
+}

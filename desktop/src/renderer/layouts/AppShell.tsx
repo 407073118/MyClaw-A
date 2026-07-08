@@ -1,0 +1,681 @@
+import React, { useEffect, useMemo, useState } from "react";
+import { Library } from "lucide-react";
+import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
+
+import TitleBar from "../components/TitleBar";
+import FallbackAvatar from "../components/FallbackAvatar";
+import WebPanel from "../components/WebPanel";
+import AgentTeamDock from "../components/AgentTeamDock";
+import TimeAssistantCapsule from "../components/time/TimeAssistantCapsule";
+
+import { useAuthStore } from "../stores/auth";
+import { useWorkspaceStore } from "../stores/workspace";
+import { useWorkflowRunsStore } from "../stores/workflow-runs";
+import { sidebarBranding } from "../utils/app-shell-branding";
+import { getAccountAvatarBackground, resolveAccountAvatarInitials } from "../utils/account-avatar";
+import { buildTimeAssistantSnapshot } from "../utils/time-assistant-presence";
+
+// ---------------------------------------------------------------------------
+// 内联 SVG 图标组件
+// ---------------------------------------------------------------------------
+
+const IconChat = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20">
+    <circle cx="12" cy="12" r="10" fill="none" stroke="currentColor" strokeWidth="2" />
+    <path fill="currentColor" d="M12 7v5l3 3" />
+  </svg>
+);
+
+const IconEmployees = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20">
+    <path
+      fill="currentColor"
+      d="M16 11c1.66 0 2.99-1.79 2.99-4S17.66 3 16 3s-3 1.79-3 4 1.34 4 3 4zm-8 0c1.66 0 2.99-1.79 2.99-4S9.66 3 8 3 5 4.79 5 7s1.34 4 3 4zm0 2c-2.33 0-7 1.17-7 3.5V21h14v-4.5C15 14.17 10.33 13 8 13zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.94 1.97 3.45V21h6v-4.5c0-2.33-4.67-3.5-7-3.5z"
+    />
+  </svg>
+);
+
+const IconToday = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20">
+    <path fill="currentColor" d="M7 2h2v3H7V2zm8 0h2v3h-2V2z" />
+    <path fill="currentColor" d="M5 4h14a2 2 0 0 1 2 2v13a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm0 6v9h14v-9H5zm2 2h5v2H7v-2zm0 4h8v2H7v-2z" />
+  </svg>
+);
+
+const IconTime = () => (
+  <svg viewBox="0 0 24 24" width="20" height="20">
+    <path
+      fill="currentColor"
+      d="M15.07 1H5a2 2 0 0 0-2 2v14h2V3h10.07V1zm3.93 4H9a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2zm0 16H9V7h10v14zm-5-3h2v2h-2zm0-10h2v8h-2zm-4 0h2v4h-2z"
+    />
+  </svg>
+);
+
+/** 渲染个人资源库导航图标。 */
+const IconResources = () => <Library size={20} strokeWidth={2} />;
+
+const IconSettings = () => (
+  <svg viewBox="0 0 24 24" width="18" height="18">
+    <path
+      fill="currentColor"
+      d="M12 15.5c-1.93 0-3.5-1.57-3.5-3.5s1.57-3.5 3.5-3.5 3.5 1.57 3.5 3.5-1.57 3.5-3.5 3.5zm7-2.12c.06-.44.1-.88.1-1.38s-.04-.94-.1-1.38l2.11-1.65c.19-.15.24-.42.12-.64l-2-3.46c-.12-.22-.39-.31-.61-.22l-2.49 1c-.52-.4-1.08-.73-1.69-.98l-.38-2.65C14.01 2.19 13.8 2 13.56 2h-3.12c-.24 0-.45.19-.48.43l-.38 2.65c-.61.25-1.17.59-1.69.98l-2.49-1c-.22-.09-.49 0-.61.22l-2 3.46c-.12.22-.07.49.12.64l2.11 1.65c-.06.44-.1.88-.1 1.38s.04.94.1 1.38l-2.11 1.65c-.19.15-.24.42-.12.64l2 3.46c.12.22.39.31.61.22l2.49-1c.52.4 1.08.73 1.69.98l.38 2.65c.03.24.24.43.48.43h3.12c.24 0 .45-.19.48-.43l.38-2.65c.61-.25 1.17-.59 1.69-.98l2.49 1c.22.09.49 0 .61-.22l2-3.46c.12-.22.07-.49-.12-.64l-2.11-1.65z"
+    />
+  </svg>
+);
+
+const IconBrand = () => (
+  <svg viewBox="0 0 24 24" width="24" height="24">
+    <path
+      fill="currentColor"
+      d="M12.06 2.75 6.18 20h2.36l1.32-4.01h4.27L15.47 20h2.35L12.06 2.75Zm0 5.41 1.37 4.18h-2.76l1.39-4.18Z"
+    />
+    <path fill="currentColor" opacity="0.34" d="m12.08 9.84 2.05 6.15H9.86z" />
+  </svg>
+);
+
+const IconBrandBootstrap = () => (
+  <svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true">
+    <path
+      fill="currentColor"
+      d="M12.06 2.75 6.18 20h2.36l1.32-4.01h4.27L15.47 20h2.35L12.06 2.75Zm0 5.41 1.37 4.18h-2.76l1.39-4.18Z"
+    />
+    <path fill="currentColor" opacity="0.34" d="m12.08 9.84 2.05 6.15H9.86z" />
+  </svg>
+);
+
+// ---------------------------------------------------------------------------
+// 导航项配置
+// ---------------------------------------------------------------------------
+
+type NavItem = {
+  to: string;
+  label: string;
+  icon: React.FC;
+  testId: string;
+};
+
+const navItems: NavItem[] = [
+  { to: "/chat", label: "对话", icon: IconChat, testId: "nav-chat" },
+  { to: "/today", label: "今日", icon: IconToday, testId: "nav-today" },
+  { to: "/time", label: "日程", icon: IconTime, testId: "nav-time" },
+  { to: "/employees", label: "助手", icon: IconEmployees, testId: "nav-employees" },
+  { to: "/resources", label: "资源库", icon: IconResources, testId: "nav-resources" },
+  { to: "/settings", label: "设置", icon: IconSettings, testId: "nav-settings" },
+];
+
+// ---------------------------------------------------------------------------
+// 启动引导屏
+// ---------------------------------------------------------------------------
+
+/** 渲染工作区启动中的引导界面与重试入口。 */
+function BootstrapSplash({
+  error,
+  message,
+  title,
+  onRetry,
+}: {
+  error: boolean;
+  title: string;
+  message: string;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="app-root-wrapper">
+      <TitleBar />
+      <main data-testid="app-bootstrap-splash" className="bootstrap-shell">
+        <section className="bootstrap-card">
+          <div className="bootstrap-brand">
+            <div className="bootstrap-logo">
+              <IconBrandBootstrap />
+            </div>
+            <div className="bootstrap-copy">
+              <span className="bootstrap-eyebrow">MyClaw Desktop</span>
+              <h1>{title}</h1>
+              <p>{message}</p>
+            </div>
+          </div>
+
+          {error ? (
+            <div className="bootstrap-error-block">
+              <button
+                data-testid="app-bootstrap-retry"
+                type="button"
+                className="bootstrap-retry-button"
+                onClick={onRetry}
+              >
+                Retry startup
+              </button>
+            </div>
+          ) : (
+            <div className="bootstrap-progress" aria-hidden="true">
+              <span className="bootstrap-progress-bar" />
+            </div>
+          )}
+        </section>
+      </main>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// AppShell 主壳层
+// ---------------------------------------------------------------------------
+
+/** 渲染桌面端主壳层，并负责启动引导、导航和全局时间助理入口。 */
+export default function AppShell() {
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  const auth = useAuthStore();
+  const loadBootstrap = useWorkspaceStore((state) => state.loadBootstrap);
+  const ready = useWorkspaceStore((state) => state.ready);
+  const loading = useWorkspaceStore((state) => state.loading);
+  const error = useWorkspaceStore((state) => state.error);
+  const requiresInitialSetup = useWorkspaceStore((state) => state.requiresInitialSetup);
+  const calendarEvents = useWorkspaceStore((state) => state.time.calendarEvents);
+  const reminders = useWorkspaceStore((state) => state.time.reminders);
+  const availabilityPolicy = useWorkspaceStore((state) => state.time.availabilityPolicy);
+  const defaultModelName = useWorkspaceStore(
+    (state) => state.models.find((m) => m.id === state.defaultModelProfileId)?.name ?? "Offline",
+  );
+  const activeSiliconPersonId = useWorkspaceStore((state) => state.activeSiliconPersonId);
+  const setActiveSiliconPersonId = useWorkspaceStore((state) => state.setActiveSiliconPersonId);
+
+  const showBootstrapError = !ready && Boolean(error);
+  const showBootstrapSplash = loading || (!ready && !error);
+  const showBootstrapScreen = showBootstrapSplash || showBootstrapError;
+
+  const bootstrapTitle = showBootstrapError ? "Workspace startup failed" : "Starting workspace";
+  const bootstrapMessage = showBootstrapError
+    ? (error ?? "Unable to load startup data from the local runtime.")
+    : "Preparing the local runtime, restoring workspace state, and opening your last session.";
+
+  const currentUser = auth.session.user ?? null;
+  const currentUserDisplayName = currentUser?.displayName ?? "个人用户";
+  const currentUserAvatarDataUrl = typeof currentUser?.avatarDataUrl === "string" && currentUser.avatarDataUrl
+    ? currentUser.avatarDataUrl
+    : null;
+  const currentUserAvatarBackground = getAccountAvatarBackground({
+    account: currentUser?.account ?? null,
+    displayName: currentUserDisplayName,
+  });
+  const currentUserAvatarInitials = resolveAccountAvatarInitials({
+    account: currentUser?.account ?? null,
+    displayName: currentUserDisplayName,
+  });
+  const runtimeStatusLabel = !ready ? (error ? "异常" : loading ? "连接中" : "未就绪") : "";
+  const [timeAssistantExpanded, setTimeAssistantExpanded] = useState(false);
+  const [timeAssistantNowIso, setTimeAssistantNowIso] = useState(() => new Date().toISOString());
+  const fallbackTimezone = useMemo(() => Intl.DateTimeFormat().resolvedOptions().timeZone, []);
+  const timeAssistantSnapshot = useMemo(() =>
+    buildTimeAssistantSnapshot({
+      nowIso: timeAssistantNowIso,
+      fallbackTimezone,
+      calendarEvents,
+      reminders,
+      availabilityPolicy,
+    }), [timeAssistantNowIso, fallbackTimezone, calendarEvents, reminders, availabilityPolicy]);
+
+  // 工作区尚未就绪时，主动拉起 bootstrap。
+  useEffect(() => {
+    if (ready || loading) {
+      return;
+    }
+    if (error) {
+      return;
+    }
+    console.info("[app-shell] 开始加载桌面端启动引导数据", { routePath: location.pathname });
+    void loadBootstrap();
+  }, [ready, loading, error, location.pathname, loadBootstrap]);
+
+  // bootstrap 完成后，如果首次启动且没有模型配置，则跳到初始化页。
+  useEffect(() => {
+    if (!ready) {
+      return;
+    }
+    if (requiresInitialSetup && !location.pathname.startsWith("/setup")) {
+      console.info("[app-shell] 缺少模型配置，跳转初始设置页");
+      void navigate("/setup", { replace: true });
+    }
+  }, [ready, requiresInitialSetup, location.pathname, navigate]);
+
+  // 全局订阅工作流引擎流式事件，确保无论当前页面是哪个都能捕获到事件。
+  useEffect(() => {
+    const unsub = window.myClawAPI.onWorkflowStream?.((event: unknown) => {
+      // 每次事件到达时动态获取最新 handler，避免闭包过期
+      useWorkflowRunsStore.getState().handleStreamEvent(event as import("@shared/contracts").WorkflowStreamEvent);
+    });
+    return () => unsub?.();
+  }, []);
+
+  useEffect(() => {
+    // 5 分钟刷新一次「现在/即将开始」标签 —— 30s tick 会让 AppShell 整树重渲，
+    // 级联到 TimeCenterPage 的所有 useMemo 重算，是已确认的卡顿源。粒度降到 5 分钟
+    // 与日程时间感知（最小 1 小时块）足够匹配。
+    const timer = window.setInterval(() => {
+      setTimeAssistantNowIso(new Date().toISOString());
+    }, 5 * 60_000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  /** 触发一次工作区 bootstrap 重试。 */
+  function handleBootstrapRetry() {
+    console.info("[app-shell] 用户请求重新加载桌面端启动引导数据");
+    void loadBootstrap();
+  }
+
+  /** 切换全局时间助理胶囊的展开状态，保持标题栏入口始终可见。 */
+  function handleToggleTimeAssistant() {
+    console.info("[app-shell] 切换全局时间助理胶囊", {
+      expanded: !timeAssistantExpanded,
+      routePath: location.pathname,
+    });
+    setTimeAssistantExpanded((current) => !current);
+  }
+
+  /** 统一跳转到日程规划，避免常驻助理与主页面入口割裂。 */
+  function handleOpenTimeCenter() {
+    console.info("[app-shell] 从全局时间助理打开日程规划", {
+      routePath: location.pathname,
+      compactLabel: timeAssistantSnapshot.compactLabel,
+    });
+    void navigate("/time");
+  }
+
+  /** 判断某个导航项是否处于当前激活状态。 */
+  function isNavItemActive(targetPath: string): boolean {
+    if (targetPath === "/") {
+      return location.pathname === targetPath;
+    }
+    return location.pathname === targetPath || location.pathname.startsWith(`${targetPath}/`);
+  }
+
+  // 启动过程中优先展示 bootstrap 屏。
+  if (showBootstrapScreen) {
+    return (
+      <BootstrapSplash
+        error={showBootstrapError}
+        title={bootstrapTitle}
+        message={bootstrapMessage}
+        onRetry={handleBootstrapRetry}
+      />
+    );
+  }
+
+  return (
+    <div className="app-root-wrapper">
+      <TitleBar
+        assistantChip={{
+          tone: timeAssistantSnapshot.tone,
+          label: timeAssistantSnapshot.compactLabel,
+          expanded: timeAssistantExpanded,
+          onClick: handleToggleTimeAssistant,
+        }}
+      />
+      <main className="shell">
+      <aside data-testid="app-sidebar" className="app-sidebar">
+        <div className="sidebar-content">
+          <header className="sidebar-header">
+            <div className="brand-row" aria-label={`${sidebarBranding.title} ${sidebarBranding.descriptor}`}>
+              <div className="brand-logo">
+                <IconBrand />
+              </div>
+              <div className="brand-meta">
+                <span className="brand-descriptor">{sidebarBranding.descriptor}</span>
+                <h2>{sidebarBranding.title}</h2>
+              </div>
+            </div>
+          </header>
+
+          <nav data-testid="app-nav" className="app-nav">
+            {navItems.map((item) => (
+              <NavLink
+                key={item.to}
+                data-testid={item.testId}
+                to={item.to}
+                end={item.to === "/"}
+                className={["nav-link", isNavItemActive(item.to) ? "active" : ""].filter(Boolean).join(" ")}
+                onClick={() => {
+                  if (activeSiliconPersonId !== null) {
+                    setActiveSiliconPersonId(null);
+                  }
+                }}
+              >
+                <div className="nav-icon-box">
+                  <item.icon />
+                </div>
+                <span className="nav-label">{item.label}</span>
+                {isNavItemActive(item.to) && <div className="active-glow" />}
+              </NavLink>
+            ))}
+          </nav>
+        </div>
+
+        <footer className="sidebar-footer">
+          <div className="user-card">
+            <div className="user-card-top">
+              <FallbackAvatar
+                data-testid="app-shell-user-avatar"
+                className="user-avatar"
+                name={currentUserDisplayName}
+                background={currentUserAvatarBackground}
+                src={currentUserAvatarDataUrl}
+                initials={currentUserAvatarInitials}
+                alt={`${currentUserDisplayName} 头像`}
+              />
+              <div className="user-info">
+                <strong className="user-name">{currentUserDisplayName}</strong>
+                <span className="user-model">
+                  <span className="user-model-name">{defaultModelName}</span>
+                  {runtimeStatusLabel && (
+                    <span
+                      className={["runtime-status-chip", error ? "is-error" : ""].filter(Boolean).join(" ")}
+                    >
+                      {runtimeStatusLabel}
+                    </span>
+                  )}
+                </span>
+              </div>
+            </div>
+          </div>
+        </footer>
+      </aside>
+
+      <section className="shell-content">
+        <Outlet />
+      </section>
+
+      <AgentTeamDock />
+      <WebPanel />
+      <TimeAssistantCapsule
+        open={timeAssistantExpanded}
+        snapshot={timeAssistantSnapshot}
+        onClose={handleToggleTimeAssistant}
+        onOpenTimeCenter={handleOpenTimeCenter}
+      />
+
+      <style>{`
+        .shell {
+          display: flex;
+          flex: 1;
+          padding: 0;
+          background: var(--bg-base);
+          overflow: hidden;
+        }
+
+        .app-sidebar {
+          width: 240px;
+          background: var(--bg-sidebar);
+          border-right: 1px solid var(--glass-border);
+          display: flex;
+          flex-direction: column;
+          padding: 20px 16px 32px;
+          z-index: 100;
+        }
+
+        .sidebar-content {
+          flex: 1;
+        }
+
+        .sidebar-header {
+          margin-bottom: 24px;
+          padding: 2px 10px 18px;
+          border-bottom: 1px solid rgba(255,255,255,0.06);
+        }
+
+        .brand-row {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          min-height: 40px;
+        }
+
+        .brand-logo {
+          width: 30px;
+          height: 30px;
+          background: rgba(255,255,255,0.035);
+          border: 1px solid rgba(255,255,255,0.06);
+          border-radius: 9px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          color: rgba(255,255,255,0.92);
+          flex-shrink: 0;
+        }
+
+        .brand-meta {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          justify-content: center;
+          gap: 2px;
+        }
+
+        .brand-descriptor {
+          font-size: 11px;
+          line-height: 1.25;
+          font-weight: 400;
+          color: var(--text-muted);
+          letter-spacing: 0.04em;
+          text-transform: uppercase;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .brand-meta h2 {
+          font-size: 16px;
+          line-height: 1.1;
+          font-weight: 600;
+          letter-spacing: -0.01em;
+          color: var(--text-primary);
+          margin: 0;
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .app-nav {
+          display: flex;
+          flex-direction: column;
+          gap: 4px;
+        }
+
+        .nav-link {
+          display: flex;
+          align-items: center;
+          gap: 12px;
+          padding: 8px 12px;
+          border-radius: var(--radius-md);
+          color: var(--text-secondary);
+          text-decoration: none;
+          transition: all 0.2s ease;
+          border: 1px solid transparent;
+        }
+
+        .nav-link:hover {
+          background: var(--glass-reflection);
+          color: var(--text-primary);
+        }
+
+        .nav-link.active {
+          background: var(--bg-card);
+          color: var(--text-primary);
+          border-color: var(--glass-border);
+        }
+
+        .nav-icon-box {
+          width: 28px;
+          height: 28px;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          border-radius: 6px;
+        }
+
+        .nav-label {
+          font-size: 14px;
+          font-weight: 500;
+        }
+
+        .sidebar-footer {
+          display: flex;
+          flex-direction: column;
+        }
+
+        .user-card {
+          background: var(--bg-card);
+          border: 1px solid var(--glass-border);
+          border-radius: var(--radius-lg);
+          overflow: hidden;
+        }
+
+        .user-card-top {
+          display: flex;
+          align-items: center;
+          gap: 10px;
+          padding: 12px;
+        }
+
+        .user-avatar {
+          width: 32px;
+          height: 32px;
+          border-radius: 8px;
+          color: #fff;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          font-size: 14px;
+          font-weight: 700;
+          flex-shrink: 0;
+          overflow: hidden;
+          border: 1px solid rgba(255, 255, 255, 0.14);
+          box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+        }
+
+        .user-info {
+          flex: 1;
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 2px;
+        }
+
+        .user-name {
+          font-size: 13px;
+          font-weight: 600;
+          color: var(--text-primary);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .user-model {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          font-size: 11px;
+          font-weight: 500;
+          color: var(--text-muted);
+          white-space: nowrap;
+          overflow: hidden;
+          text-overflow: ellipsis;
+        }
+
+        .user-model-name {
+          overflow: hidden;
+          text-overflow: ellipsis;
+          white-space: nowrap;
+        }
+
+        .runtime-status-chip {
+          display: inline-flex;
+          align-items: center;
+          height: 18px;
+          padding: 0 6px;
+          border-radius: 999px;
+          border: 1px solid rgba(255,255,255,0.08);
+          background: rgba(255,255,255,0.05);
+          color: var(--text-secondary);
+          font-size: 10px;
+          line-height: 1;
+          flex-shrink: 0;
+        }
+
+        .runtime-status-chip.is-error {
+          color: #fca5a5;
+          border-color: rgba(248, 113, 113, 0.22);
+          background: rgba(248, 113, 113, 0.12);
+        }
+
+        .user-settings-icon {
+          width: 32px;
+          height: 32px;
+          flex: 0 0 32px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          color: var(--text-muted);
+          background: rgba(255, 255, 255, 0.04);
+          border: 1px solid var(--glass-border);
+          border-radius: 8px;
+          text-decoration: none;
+          transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+        }
+
+        .user-settings-icon:hover {
+          color: var(--text-primary);
+          background: var(--glass-reflection);
+          border-color: rgba(255, 255, 255, 0.14);
+        }
+
+        .user-settings-icon.active {
+          color: var(--accent-cyan);
+          background: rgba(45, 212, 191, 0.08);
+          border-color: rgba(45, 212, 191, 0.22);
+        }
+
+        .shell-content {
+          flex: 1;
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          overflow: hidden;
+          height: 100%;
+        }
+
+        @media (max-width: 1024px) {
+          .app-sidebar {
+            width: 64px;
+            padding: 16px 8px;
+          }
+
+          .brand-meta,
+          .nav-label,
+          .model-name {
+            display: none;
+          }
+
+          .sidebar-header {
+            padding: 0;
+            border-bottom: none;
+          }
+
+          .brand-row {
+            width: 36px;
+            min-height: 36px;
+            justify-content: center;
+            margin: 0 auto;
+          }
+
+          .brand-logo {
+            width: 36px;
+            height: 36px;
+            border-radius: 12px;
+          }
+        }
+      `}</style>
+      </main>
+    </div>
+  );
+}

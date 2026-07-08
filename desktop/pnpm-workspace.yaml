@@ -1,0 +1,6 @@
+packages: []
+allowBuilds:
+  canvas: set this to true or false
+  electron: true
+  esbuild: set this to true or false
+  sharp: set this to true or false
